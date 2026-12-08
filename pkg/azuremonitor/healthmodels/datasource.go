@@ -56,8 +56,8 @@ func executeQuery(ctx context.Context, query backend.DataQuery, info types.Datas
 		return backend.DataResponse{}, backend.PluginError(fmt.Errorf("decode Health Models query: %w", err))
 	}
 	healthQuery := model.AzureHealthModels
-	if healthQuery == nil || healthQuery.HealthModelResourceId == nil || healthQuery.QueryType == nil {
-		return backend.DataResponse{}, fmt.Errorf("select a Health Model and query type")
+	if healthQuery == nil || healthQuery.HealthModelResourceId == nil {
+		return backend.DataResponse{}, fmt.Errorf("select an Azure Monitor Health Model")
 	}
 	modelID := *healthQuery.HealthModelResourceId
 	if !modelIDPattern.MatchString(modelID) {
@@ -71,13 +71,17 @@ func executeQuery(ctx context.Context, query backend.DataQuery, info types.Datas
 	if model.Subscription != nil && *model.Subscription != "" && !strings.EqualFold(*model.Subscription, strings.Split(modelID, "/")[2]) {
 		return backend.DataResponse{}, fmt.Errorf("the selected Health Model does not belong to the selected subscription")
 	}
-	switch *healthQuery.QueryType {
-	case dataquery.AzureHealthModelsQueryTypeEntityHealthSnapshot:
+	format := dataquery.AzureHealthModelsResultFormatModelGraph
+	if healthQuery.ResultFormat != nil {
+		format = *healthQuery.ResultFormat
+	}
+	switch format {
+	case dataquery.AzureHealthModelsResultFormatModelGraph:
 		return executeSnapshotQuery(ctx, query, modelID, info, client, audience)
-	case dataquery.AzureHealthModelsQueryTypeEntityHealthHistory:
+	case dataquery.AzureHealthModelsResultFormatTimeSeries:
 		return executeHistoryQuery(ctx, query, modelID, info, client, audience)
 	default:
-		return backend.DataResponse{}, fmt.Errorf("unsupported Health Models query type: %s", *healthQuery.QueryType)
+		return backend.DataResponse{}, fmt.Errorf("unsupported Health Models result format %q; use modelGraph or timeSeries", format)
 	}
 }
 
@@ -85,25 +89,36 @@ func executeSnapshotQuery(ctx context.Context, query backend.DataQuery, modelID 
 	if query.TimeRange.To.IsZero() {
 		return backend.DataResponse{}, fmt.Errorf("Health Models requires a valid query time range")
 	}
-	resources, err := loadQueryResources(ctx, modelID, query.TimeRange.To, info, client, audience)
+	resources, err := loadQueryResources(ctx, modelID, query.TimeRange.To, info, client, audience, true)
 	if err != nil {
 		return backend.DataResponse{}, err
 	}
-	results, err := readEntities(ctx, resources.entities, func(name string) entityResult {
-		return readEntitySnapshot(ctx, resources.client, resources.endpoint, name, query.TimeRange.To)
-	})
+	snapshots, err := readSnapshotStates(ctx, resources, query.TimeRange.To)
 	if err != nil {
 		return backend.DataResponse{}, err
 	}
-	frame := snapshotFrame(resources.entities, results, query.TimeRange.To)
-	return entityResponse(query.RefID, frame, results, resources.relationships), nil
+	relationships := make([]Relationship, len(resources.relationships))
+	for i, relationship := range resources.relationships {
+		relationships[i] = Relationship{
+			ID: relationship.ID, Source: relationship.Properties.ParentEntityName, Target: relationship.Properties.ChildEntityName,
+		}
+	}
+	frames, err := buildGraphFrames(query.RefID, frameEntities(resources.entities), relationships, snapshots)
+	if err != nil {
+		return backend.DataResponse{}, err
+	}
+	return backend.DataResponse{Frames: frames}, nil
 }
 
 func executeHistoryQuery(ctx context.Context, query backend.DataQuery, modelID string, info types.DatasourceInfo, client *http.Client, audience string) (backend.DataResponse, error) {
 	if query.TimeRange.To.IsZero() || query.TimeRange.From.IsZero() || !query.TimeRange.From.Before(query.TimeRange.To) {
 		return backend.DataResponse{}, fmt.Errorf("Health Models requires a valid query time range")
 	}
-	resources, err := loadQueryResources(ctx, modelID, query.TimeRange.To, info, client, audience)
+	resources, err := loadQueryResources(ctx, modelID, query.TimeRange.To, info, client, audience, false)
+	if err != nil {
+		return backend.DataResponse{}, err
+	}
+	snapshots, err := readSnapshotStates(ctx, resources, query.TimeRange.To)
 	if err != nil {
 		return backend.DataResponse{}, err
 	}
@@ -113,16 +128,25 @@ func executeHistoryQuery(ctx context.Context, query backend.DataQuery, modelID s
 	if err != nil {
 		return backend.DataResponse{}, err
 	}
-	frame := historyFrame(resources.entities, results)
-	response := entityResponse(query.RefID, frame, results, resources.relationships)
-	errors := entityErrorsFrame(query.RefID, resources.entities, results)
-	if errors.Rows() > 0 {
-		response.Frames = append(response.Frames, errors)
+	if err := entityResultsError("history", results); err != nil {
+		return backend.DataResponse{}, err
 	}
-	return response, nil
+	histories := make(map[string][]Transition, len(results))
+	for _, result := range results {
+		transitions := make([]Transition, len(result.Transitions))
+		for i, transition := range result.Transitions {
+			transitions[i] = Transition(transition)
+		}
+		histories[result.EntityName] = transitions
+	}
+	frames, err := buildHistoryFrames(query.RefID, frameEntities(resources.entities), snapshots, histories, query.TimeRange)
+	if err != nil {
+		return backend.DataResponse{}, err
+	}
+	return backend.DataResponse{Frames: frames}, nil
 }
 
-func loadQueryResources(ctx context.Context, modelID string, timestamp time.Time, info types.DatasourceInfo, client *http.Client, audience string) (*queryResources, error) {
+func loadQueryResources(ctx context.Context, modelID string, timestamp time.Time, info types.DatasourceInfo, client *http.Client, audience string, includeRelationships bool) (*queryResources, error) {
 	arm, ok := info.Services[types.RouteAzureMonitor]
 	if !ok || arm.HTTPClient == nil || client == nil {
 		return nil, fmt.Errorf("Health Models requires configured ARM and Cloud Health clients")
@@ -164,6 +188,10 @@ func loadQueryResources(ctx context.Context, modelID string, timestamp time.Time
 		}
 		seen[entity.Name] = true
 	}
+	resources := &queryResources{endpoint: endpoint, entities: entities, client: &healthClient}
+	if !includeRelationships {
+		return resources, nil
+	}
 	relationshipURL := modelURL.JoinPath("relationships")
 	relationshipURL.RawQuery = modelURL.RawQuery
 	relationshipRecords, err := getPages(ctx, &armClient, relationshipURL)
@@ -180,7 +208,8 @@ func loadQueryResources(ctx context.Context, modelID string, timestamp time.Time
 			return nil, fmt.Errorf("the relationship list contains a malformed relationship")
 		}
 	}
-	return &queryResources{endpoint: endpoint, entities: entities, relationships: relationships, client: &healthClient}, nil
+	resources.relationships = relationships
+	return resources, nil
 }
 
 func readEntities(ctx context.Context, entities []entityDefinition, read func(string) entityResult) ([]entityResult, error) {
@@ -201,4 +230,21 @@ func readEntities(ctx context.Context, entities []entityDefinition, read func(st
 		return nil, err
 	}
 	return results, nil
+}
+
+func readSnapshotStates(ctx context.Context, resources *queryResources, timestamp time.Time) (map[string]string, error) {
+	results, err := readEntities(ctx, resources.entities, func(name string) entityResult {
+		return readEntitySnapshot(ctx, resources.client, resources.endpoint, name, timestamp)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := entityResultsError("snapshot", results); err != nil {
+		return nil, err
+	}
+	states := make(map[string]string, len(results))
+	for _, result := range results {
+		states[result.EntityName] = result.Snapshot.HealthState
+	}
+	return states, nil
 }
