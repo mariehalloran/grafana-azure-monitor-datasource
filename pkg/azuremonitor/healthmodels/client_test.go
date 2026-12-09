@@ -43,20 +43,36 @@ func TestValidateEndpoint(t *testing.T) {
 }
 
 func TestGetPages(t *testing.T) {
-	initial, err := url.Parse(testEndpoint + "/api/entities/child-entity/transitions?api-version=" + DataPlaneAPIVersion)
-	require.NoError(t, err)
-	requests := 0
-	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		requests++
-		if req.URL.Query().Get("nextMarker") == "" {
-			return jsonResponse(200, `{"value":[{"newState":"Healthy"}],"nextLink":"?nextMarker=second"}`), nil
-		}
-		return jsonResponse(200, `{"value":[{"newState":"Unhealthy"}]}`), nil
-	})}
-	records, err := getPages(context.Background(), client, initial)
-	require.NoError(t, err)
-	require.Len(t, records, 2)
-	require.Equal(t, 2, requests)
+	for _, tt := range []struct {
+		name     string
+		nextLink string
+		expected url.Values
+	}{
+		{"query relative", "?nextMarker=second", url.Values{"api-version": {DataPlaneAPIVersion}, "startAt": {"start"}, "endAt": {"end"}, "nextMarker": {"second"}}},
+		{"path relative", "transitions?nextMarker=second", url.Values{"api-version": {DataPlaneAPIVersion}, "startAt": {"start"}, "endAt": {"end"}, "nextMarker": {"second"}}},
+		{"relative override", "?api-version=next&nextMarker=second", url.Values{"api-version": {"next"}, "startAt": {"start"}, "endAt": {"end"}, "nextMarker": {"second"}}},
+		{"absolute", testEndpoint + "/api/entities/child-entity/transitions?nextMarker=second", url.Values{"nextMarker": {"second"}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			initial, err := url.Parse(testEndpoint + "/api/entities/child-entity/transitions?api-version=" + DataPlaneAPIVersion + "&startAt=start&endAt=end")
+			require.NoError(t, err)
+			requests := 0
+			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				requests++
+				if requests == 1 {
+					body, err := json.Marshal(map[string]any{"value": []any{map[string]string{"newState": "Healthy"}}, "nextLink": tt.nextLink})
+					require.NoError(t, err)
+					return jsonResponse(200, string(body)), nil
+				}
+				require.Equal(t, tt.expected, req.URL.Query())
+				return jsonResponse(200, `{"value":[{"newState":"Unhealthy"}]}`), nil
+			})}
+			records, err := getPages(context.Background(), client, initial)
+			require.NoError(t, err)
+			require.Len(t, records, 2)
+			require.Equal(t, 2, requests)
+		})
+	}
 }
 
 func TestGetPagesRejectsInvalidContinuations(t *testing.T) {

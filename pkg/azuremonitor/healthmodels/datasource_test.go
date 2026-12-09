@@ -197,6 +197,90 @@ func TestBackendQueryIgnoresLegacyBrowserEndpoint(t *testing.T) {
 	require.NoError(t, response.Responses["A"].Error)
 }
 
+func TestBackendQuerySharesARMResourcesWithinBatch(t *testing.T) {
+	for _, mode := range []string{"same model and time", "same time in another zone", "history before snapshot", "different model", "different time"} {
+		t.Run(mode, func(t *testing.T) {
+			queries := []backend.DataQuery{testQuery(false), testQuery(true), testQuery(false)}
+			queries[1].RefID = "B"
+			queries[2].RefID = "C"
+			expectedARMCalls := 3
+			switch mode {
+			case "same time in another zone":
+				queries[1].TimeRange.To = queries[1].TimeRange.To.In(time.FixedZone("offset", 3600))
+			case "history before snapshot":
+				queries[0], queries[1] = queries[1], queries[0]
+			case "different model":
+				queries[1].JSON = json.RawMessage(strings.Replace(string(queries[1].JSON), "model-1", "model-2", 1))
+				expectedARMCalls = 5
+			case "different time":
+				queries[1].TimeRange.To = queries[1].TimeRange.To.Add(time.Minute)
+				expectedARMCalls = 5
+			}
+			armCalls := 0
+			var healthCalls atomic.Int32
+			info, client := testServices(func(req *http.Request) (*http.Response, error) {
+				armCalls++
+				if strings.HasSuffix(req.URL.Path, "/entities") {
+					return jsonResponse(200, `{"value":[{"id":"child-id","name":"child-entity","properties":{"displayName":"Child"}}]}`), nil
+				}
+				if strings.HasSuffix(req.URL.Path, "/relationships") {
+					return jsonResponse(200, `{"value":[]}`), nil
+				}
+				return jsonResponse(200, fmt.Sprintf(`{"id":%q,"name":"model","properties":{"dataPlaneUri":%q}}`, req.URL.Path, testEndpoint)), nil
+			}, func(req *http.Request) (*http.Response, error) {
+				healthCalls.Add(1)
+				if strings.HasSuffix(req.URL.Path, "/transitions") {
+					return jsonResponse(200, `{"value":[]}`), nil
+				}
+				return jsonResponse(200, `{"entityName":"child-entity","healthState":"Healthy"}`), nil
+			})
+			ds := &Datasource{}
+			for batch := 1; batch <= 2; batch++ {
+				response, err := ds.ExecuteTimeSeriesQuery(context.Background(), queries, info, client, testAudience, false)
+				require.NoError(t, err)
+				for _, refID := range []string{"A", "B", "C"} {
+					result := response.Responses[refID]
+					require.NoError(t, result.Error)
+					if refID == "B" {
+						require.Len(t, result.Frames, 1)
+					} else {
+						require.Len(t, result.Frames, 2)
+					}
+					for _, frame := range result.Frames {
+						require.Equal(t, refID, frame.RefID)
+					}
+				}
+				require.Equal(t, "nodes", response.Responses["A"].Frames[0].Name)
+				require.Equal(t, "child-entity", response.Responses["B"].Frames[0].Name)
+				require.Equal(t, "nodes", response.Responses["C"].Frames[0].Name)
+				require.Equal(t, expectedARMCalls*batch, armCalls)
+				require.Equal(t, int32(4*batch), healthCalls.Load())
+			}
+		})
+	}
+}
+
+func TestBackendQueryRetriesFailedARMReadsWithinBatch(t *testing.T) {
+	armCalls := 0
+	info, client := testServices(func(req *http.Request) (*http.Response, error) {
+		armCalls++
+		if armCalls == 1 {
+			return jsonResponse(503, `{"error":{"message":"Temporarily unavailable"}}`), nil
+		}
+		return armResponse(req)
+	}, func(req *http.Request) (*http.Response, error) {
+		return jsonResponse(200, `{"entityName":"child-entity","healthState":"Healthy"}`), nil
+	})
+	queries := []backend.DataQuery{testQuery(false), testQuery(false)}
+	queries[1].RefID = "B"
+	response, err := (&Datasource{}).ExecuteTimeSeriesQuery(context.Background(), queries, info, client, testAudience, false)
+	require.NoError(t, err)
+	require.ErrorContains(t, response.Responses["A"].Error, "Temporarily unavailable")
+	require.Equal(t, backend.ErrorSourceDownstream, response.Responses["A"].ErrorSource)
+	require.NoError(t, response.Responses["B"].Error)
+	require.Equal(t, 4, armCalls)
+}
+
 func TestBackendQueryReportsEntityFailuresWithoutIncompleteFrames(t *testing.T) {
 	for _, history := range []bool{false, true} {
 		for _, all := range []bool{false, true} {
@@ -263,6 +347,9 @@ func TestBackendQueryReportsARMErrorsAndUnsafeEndpoints(t *testing.T) {
 			require.Zero(t, healthCalls.Load())
 			if mode == "ARM error" {
 				require.ErrorContains(t, result.Error, "API version unavailable")
+				require.Equal(t, backend.ErrorSourceDownstream, result.ErrorSource)
+			} else {
+				require.NotEqual(t, backend.ErrorSourceDownstream, result.ErrorSource)
 			}
 		})
 	}
@@ -278,7 +365,61 @@ func TestBackendQueryCancellation(t *testing.T) {
 	response, err := (&Datasource{}).ExecuteTimeSeriesQuery(ctx, []backend.DataQuery{testQuery(false)}, info, client, testAudience, false)
 	require.NoError(t, err)
 	require.ErrorIs(t, response.Responses["A"].Error, context.Canceled)
+	require.Equal(t, backend.ErrorSourceDownstream, response.Responses["A"].ErrorSource)
 	require.Empty(t, response.Responses["A"].Frames)
+}
+
+func TestReadEntitiesRefillsAvailableSlots(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	entities := make([]entityDefinition, maxConcurrentReads+1)
+	for i := range entities {
+		entities[i].Name = fmt.Sprint(i)
+	}
+	started := make(chan string, len(entities))
+	release := make(chan struct{}, len(entities))
+	done := make(chan struct{})
+	var active atomic.Int32
+	var results []entityResult
+	var err error
+	go func() {
+		defer close(done)
+		results, err = readEntities(ctx, entities, func(name string) entityResult {
+			if count := active.Add(1); count > maxConcurrentReads {
+				t.Errorf("too many concurrent reads: %d", count)
+			}
+			defer active.Add(-1)
+			started <- name
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return entityResult{EntityName: name}
+		})
+	}()
+	defer func() { cancel(); <-done }()
+	for range maxConcurrentReads {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("initial reads did not start")
+		}
+	}
+	release <- struct{}{}
+	select {
+	case name := <-started:
+		require.Equal(t, entities[maxConcurrentReads].Name, name)
+	case <-ctx.Done():
+		t.Fatal("next entity did not start when one slot became available")
+	}
+	for range entities {
+		release <- struct{}{}
+	}
+	<-done
+	require.NoError(t, err)
+	for i, result := range results {
+		require.Equal(t, entities[i].Name, result.EntityName)
+	}
 }
 
 func TestBackendQueryPreservesErrorSources(t *testing.T) {
@@ -349,7 +490,7 @@ func TestBackendQueryMixedFailuresPreservePluginErrorSource(t *testing.T) {
 }
 
 func TestBackendQueryEmptyHistoryAndMalformedHealth(t *testing.T) {
-	for _, mode := range []string{"empty", "snapshot", "history"} {
+	for _, mode := range []string{"empty", "snapshot", "history", "missing state"} {
 		t.Run(mode, func(t *testing.T) {
 			info, client := testServices(armResponse, func(req *http.Request) (*http.Response, error) {
 				body := `{"entityName":"child-entity","healthState":"Healthy"}`
@@ -360,6 +501,8 @@ func TestBackendQueryEmptyHistoryAndMalformedHealth(t *testing.T) {
 					body = `{"entityName":"wrong-entity","healthState":"Healthy"}`
 				} else if mode == "history" && strings.HasSuffix(req.URL.Path, "/transitions") {
 					body = `{"value":[{"previousState":"Unknown","newState":"Healthy","occurredAt":"invalid"}]}`
+				} else if mode == "missing state" {
+					body = `{"value":[{"newState":"Healthy","occurredAt":"2026-11-24T22:30:00Z"}]}`
 				}
 				return jsonResponse(200, body), nil
 			})
@@ -372,6 +515,7 @@ func TestBackendQueryEmptyHistoryAndMalformedHealth(t *testing.T) {
 				require.Equal(t, data.FieldTypeTime, response.Responses["A"].Frames[0].Fields[0].Type())
 			} else {
 				require.Error(t, response.Responses["A"].Error)
+				require.Equal(t, backend.ErrorSourcePlugin, response.Responses["A"].ErrorSource)
 			}
 		})
 	}
@@ -413,6 +557,9 @@ func TestBackendQueryHistoryUsesPaginatedEntitiesAndTransitions(t *testing.T) {
 	frame := result.Frames[0]
 	_, err = frame.MarshalArrow()
 	require.NoError(t, err)
+	for i := 0; i < frame.Rows(); i++ {
+		require.NotContains(t, frameRecord(t, frame, i), "error")
+	}
 	require.Equal(t, "first-entity", frame.Name)
 	require.Equal(t, 4, frame.Rows())
 	require.Equal(t, map[string]any{"time": "2026-11-24T22:10:00.1234567Z", "healthState": float64(0)}, frameRecord(t, frame, 1))
@@ -545,18 +692,21 @@ func TestBackendQueryReportsRelationshipFailures(t *testing.T) {
 				require.ErrorContains(t, result.Error, "Relationships denied")
 			default:
 				require.ErrorContains(t, result.Error, "malformed relationship")
+				require.NotEqual(t, backend.ErrorSourceDownstream, result.ErrorSource)
 			}
 		})
 	}
 }
 
 func TestBackendQueryRejectsInvalidQueriesBeforeARMReads(t *testing.T) {
-	for _, mode := range []string{"missing model", "relative path", "wrong subscription", "unknown format", "empty format", "invalid range", "missing history start", "missing snapshot end"} {
+	for _, mode := range []string{"missing model", "invalid model ID", "relative path", "wrong subscription", "unknown format", "empty format", "invalid range", "missing history start", "missing snapshot end", "missing clients", "invalid ARM URL"} {
 		t.Run(mode, func(t *testing.T) {
 			query := testQuery(true)
 			switch mode {
 			case "missing model":
 				query.JSON = json.RawMessage(`{"azureHealthModels":{}}`)
+			case "invalid model ID":
+				query.JSON = json.RawMessage(strings.Replace(string(query.JSON), testModelID, "model-1", 1))
 			case "relative path":
 				query.JSON = json.RawMessage(strings.Replace(string(query.JSON), "model-1", "..", 1))
 			case "wrong subscription":
@@ -578,6 +728,13 @@ func TestBackendQueryRejectsInvalidQueriesBeforeARMReads(t *testing.T) {
 				calls++
 				return armResponse(req)
 			}, nil)
+			if mode == "missing clients" {
+				info.Services = nil
+			} else if mode == "invalid ARM URL" {
+				arm := info.Services[types.RouteAzureMonitor]
+				arm.URL = "http://management.azure.com"
+				info.Services[types.RouteAzureMonitor] = arm
+			}
 			response, err := (&Datasource{}).ExecuteTimeSeriesQuery(context.Background(), []backend.DataQuery{query}, info, client, testAudience, false)
 			require.NoError(t, err)
 			require.Error(t, response.Responses["A"].Error)

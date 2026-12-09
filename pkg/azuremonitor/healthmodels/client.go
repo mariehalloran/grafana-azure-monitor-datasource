@@ -103,10 +103,23 @@ func getPages(ctx context.Context, client *http.Client, initial *url.URL) ([]jso
 		if page.NextLink == "" {
 			return records, nil
 		}
-		next, err := current.Parse(page.NextLink)
-		if err != nil || next.Scheme != initial.Scheme || next.Host != initial.Host ||
+		reference, err := url.Parse(page.NextLink)
+		if err != nil {
+			return nil, fmt.Errorf("invalid Health Models nextLink: %w", err)
+		}
+		next := current.ResolveReference(reference)
+		if next.Scheme != initial.Scheme || next.Host != initial.Host ||
 			next.User != nil || next.Fragment != "" || next.EscapedPath() != initial.EscapedPath() {
 			return nil, fmt.Errorf("Health Models nextLink must stay on the original endpoint and operation")
+		}
+		if !reference.IsAbs() && reference.Host == "" {
+			params := next.Query()
+			for key, values := range initial.Query() {
+				if _, exists := params[key]; !exists {
+					params[key] = values
+				}
+			}
+			next.RawQuery = params.Encode()
 		}
 		if len(seen) >= maxPages {
 			return nil, fmt.Errorf("Health Models pagination exceeded %d pages", maxPages)

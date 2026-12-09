@@ -8,10 +8,10 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/grafana/grafana-azure-monitor-datasource/pkg/azuremonitor/kinds/dataquery"
 	"github.com/grafana/grafana-azure-monitor-datasource/pkg/azuremonitor/types"
@@ -25,24 +25,42 @@ var entityNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{1,258}[a-zA
 type Datasource struct{}
 
 type queryResources struct {
-	endpoint      *url.URL
-	entities      []entityDefinition
-	relationships []relationshipDefinition
-	client        *http.Client
+	endpoint            *url.URL
+	entities            []entityDefinition
+	relationships       []relationshipDefinition
+	relationshipsLoaded bool
+	client              *http.Client
+	armClient           *http.Client
+	modelURL            *url.URL
 }
+
+type queryResourceLoader func(modelID string, timestamp time.Time) (*queryResources, error)
 
 func (d *Datasource) ResourceRequest(rw http.ResponseWriter, _ *http.Request, _ *http.Client) (http.ResponseWriter, error) {
 	return rw, fmt.Errorf("Health Models data is only available through query execution")
 }
 
 func (d *Datasource) ExecuteTimeSeriesQuery(ctx context.Context, queries []backend.DataQuery, info types.DatasourceInfo, client *http.Client, audience string, _ bool) (*backend.QueryDataResponse, error) {
+	type resourceKey struct {
+		modelID   string
+		timestamp time.Time
+	}
+	cache := make(map[resourceKey]*queryResources)
+	loadResources := func(modelID string, timestamp time.Time) (*queryResources, error) {
+		key := resourceKey{modelID: strings.ToLower(modelID), timestamp: timestamp.UTC()}
+		if resources, ok := cache[key]; ok {
+			return resources, nil
+		}
+		resources, err := loadQueryResources(ctx, modelID, timestamp, info, client, audience)
+		if err == nil {
+			cache[key] = resources
+		}
+		return resources, err
+	}
 	response := backend.NewQueryDataResponse()
 	for _, query := range queries {
-		result, err := executeQuery(ctx, query, info, client, audience)
+		result, err := executeQuery(ctx, query, loadResources)
 		if err != nil {
-			if !backend.IsPluginError(err) {
-				err = backend.DownstreamError(err)
-			}
 			result = backend.ErrorResponseWithErrorSource(err)
 		}
 		response.Responses[query.RefID] = result
@@ -50,26 +68,26 @@ func (d *Datasource) ExecuteTimeSeriesQuery(ctx context.Context, queries []backe
 	return response, nil
 }
 
-func executeQuery(ctx context.Context, query backend.DataQuery, info types.DatasourceInfo, client *http.Client, audience string) (backend.DataResponse, error) {
+func executeQuery(ctx context.Context, query backend.DataQuery, loadResources queryResourceLoader) (backend.DataResponse, error) {
 	var model dataquery.AzureMonitorQuery
 	if err := json.Unmarshal(query.JSON, &model); err != nil {
 		return backend.DataResponse{}, backend.PluginError(fmt.Errorf("decode Health Models query: %w", err))
 	}
 	healthQuery := model.AzureHealthModels
 	if healthQuery == nil || healthQuery.HealthModelResourceId == nil {
-		return backend.DataResponse{}, fmt.Errorf("select an Azure Monitor Health Model")
+		return backend.DataResponse{}, backend.DownstreamErrorf("select an Azure Monitor Health Model")
 	}
 	modelID := *healthQuery.HealthModelResourceId
 	if !modelIDPattern.MatchString(modelID) {
-		return backend.DataResponse{}, fmt.Errorf("healthModelResourceId must be a full Health Model ARM resource ID")
+		return backend.DataResponse{}, backend.DownstreamErrorf("healthModelResourceId must be a full Health Model ARM resource ID")
 	}
 	for _, part := range strings.Split(modelID, "/") {
 		if part == "." || part == ".." {
-			return backend.DataResponse{}, fmt.Errorf("Health Model resource ID must not contain relative path segments")
+			return backend.DataResponse{}, backend.DownstreamErrorf("Health Model resource ID must not contain relative path segments")
 		}
 	}
 	if model.Subscription != nil && *model.Subscription != "" && !strings.EqualFold(*model.Subscription, strings.Split(modelID, "/")[2]) {
-		return backend.DataResponse{}, fmt.Errorf("the selected Health Model does not belong to the selected subscription")
+		return backend.DataResponse{}, backend.DownstreamErrorf("the selected Health Model does not belong to the selected subscription")
 	}
 	format := dataquery.AzureHealthModelsResultFormatModelGraph
 	if healthQuery.ResultFormat != nil {
@@ -77,20 +95,23 @@ func executeQuery(ctx context.Context, query backend.DataQuery, info types.Datas
 	}
 	switch format {
 	case dataquery.AzureHealthModelsResultFormatModelGraph:
-		return executeSnapshotQuery(ctx, query, modelID, info, client, audience)
+		return executeSnapshotQuery(ctx, query, modelID, loadResources)
 	case dataquery.AzureHealthModelsResultFormatTimeSeries:
-		return executeHistoryQuery(ctx, query, modelID, info, client, audience)
+		return executeHistoryQuery(ctx, query, modelID, loadResources)
 	default:
-		return backend.DataResponse{}, fmt.Errorf("unsupported Health Models result format %q; use modelGraph or timeSeries", format)
+		return backend.DataResponse{}, backend.DownstreamErrorf("unsupported Health Models result format %q; use modelGraph or timeSeries", format)
 	}
 }
 
-func executeSnapshotQuery(ctx context.Context, query backend.DataQuery, modelID string, info types.DatasourceInfo, client *http.Client, audience string) (backend.DataResponse, error) {
+func executeSnapshotQuery(ctx context.Context, query backend.DataQuery, modelID string, loadResources queryResourceLoader) (backend.DataResponse, error) {
 	if query.TimeRange.To.IsZero() {
-		return backend.DataResponse{}, fmt.Errorf("Health Models requires a valid query time range")
+		return backend.DataResponse{}, backend.DownstreamErrorf("Health Models requires a valid query time range")
 	}
-	resources, err := loadQueryResources(ctx, modelID, query.TimeRange.To, info, client, audience, true)
+	resources, err := loadResources(modelID, query.TimeRange.To)
 	if err != nil {
+		return backend.DataResponse{}, err
+	}
+	if err := loadQueryRelationships(ctx, resources); err != nil {
 		return backend.DataResponse{}, err
 	}
 	snapshots, err := readSnapshotStates(ctx, resources, query.TimeRange.To)
@@ -110,11 +131,11 @@ func executeSnapshotQuery(ctx context.Context, query backend.DataQuery, modelID 
 	return backend.DataResponse{Frames: frames}, nil
 }
 
-func executeHistoryQuery(ctx context.Context, query backend.DataQuery, modelID string, info types.DatasourceInfo, client *http.Client, audience string) (backend.DataResponse, error) {
+func executeHistoryQuery(ctx context.Context, query backend.DataQuery, modelID string, loadResources queryResourceLoader) (backend.DataResponse, error) {
 	if query.TimeRange.To.IsZero() || query.TimeRange.From.IsZero() || !query.TimeRange.From.Before(query.TimeRange.To) {
-		return backend.DataResponse{}, fmt.Errorf("Health Models requires a valid query time range")
+		return backend.DataResponse{}, backend.DownstreamErrorf("Health Models requires a valid query time range")
 	}
-	resources, err := loadQueryResources(ctx, modelID, query.TimeRange.To, info, client, audience, false)
+	resources, err := loadResources(modelID, query.TimeRange.To)
 	if err != nil {
 		return backend.DataResponse{}, err
 	}
@@ -146,10 +167,10 @@ func executeHistoryQuery(ctx context.Context, query backend.DataQuery, modelID s
 	return backend.DataResponse{Frames: frames}, nil
 }
 
-func loadQueryResources(ctx context.Context, modelID string, timestamp time.Time, info types.DatasourceInfo, client *http.Client, audience string, includeRelationships bool) (*queryResources, error) {
+func loadQueryResources(ctx context.Context, modelID string, timestamp time.Time, info types.DatasourceInfo, client *http.Client, audience string) (*queryResources, error) {
 	arm, ok := info.Services[types.RouteAzureMonitor]
 	if !ok || arm.HTTPClient == nil || client == nil {
-		return nil, fmt.Errorf("Health Models requires configured ARM and Cloud Health clients")
+		return nil, backend.DownstreamErrorf("Health Models requires configured ARM and Cloud Health clients")
 	}
 	armClient, healthClient := *arm.HTTPClient, *client
 	armClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
@@ -157,7 +178,7 @@ func loadQueryResources(ctx context.Context, modelID string, timestamp time.Time
 	params := url.Values{"api-version": {ARMApiVersion}, "timestamp": {timestamp.UTC().Format(time.RFC3339Nano)}}
 	modelURL, err := requestURL(arm.URL, modelID, params)
 	if err != nil {
-		return nil, err
+		return nil, backend.DownstreamError(err)
 	}
 	var metadata healthModel
 	if err := getJSON(ctx, &armClient, modelURL, &metadata); err != nil {
@@ -188,46 +209,54 @@ func loadQueryResources(ctx context.Context, modelID string, timestamp time.Time
 		}
 		seen[entity.Name] = true
 	}
-	resources := &queryResources{endpoint: endpoint, entities: entities, client: &healthClient}
-	if !includeRelationships {
-		return resources, nil
+	return &queryResources{
+		endpoint: endpoint, entities: entities, client: &healthClient, armClient: &armClient, modelURL: modelURL,
+	}, nil
+}
+
+func loadQueryRelationships(ctx context.Context, resources *queryResources) error {
+	if resources.relationshipsLoaded {
+		return nil
 	}
-	relationshipURL := modelURL.JoinPath("relationships")
-	relationshipURL.RawQuery = modelURL.RawQuery
-	relationshipRecords, err := getPages(ctx, &armClient, relationshipURL)
+	relationshipURL := resources.modelURL.JoinPath("relationships")
+	relationshipURL.RawQuery = resources.modelURL.RawQuery
+	relationshipRecords, err := getPages(ctx, resources.armClient, relationshipURL)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	relationships := make([]relationshipDefinition, len(relationshipRecords))
 	for i, raw := range relationshipRecords {
 		relationship := &relationships[i]
 		if err := json.Unmarshal(raw, relationship); err != nil {
-			return nil, backend.PluginError(fmt.Errorf("decode Health Models relationship: %w", err))
+			return backend.PluginError(fmt.Errorf("decode Health Models relationship: %w", err))
 		}
 		if relationship.ID == "" || relationship.Name == "" || relationship.Properties.ParentEntityName == "" || relationship.Properties.ChildEntityName == "" {
-			return nil, fmt.Errorf("the relationship list contains a malformed relationship")
+			return fmt.Errorf("the relationship list contains a malformed relationship")
 		}
 	}
 	resources.relationships = relationships
-	return resources, nil
+	resources.relationshipsLoaded = true
+	return nil
 }
 
 func readEntities(ctx context.Context, entities []entityDefinition, read func(string) entityResult) ([]entityResult, error) {
 	results := make([]entityResult, len(entities))
-	for offset := 0; offset < len(entities); offset += maxConcurrentReads {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		var group sync.WaitGroup
-		for i := offset; i < min(offset+maxConcurrentReads, len(entities)); i++ {
-			group.Go(func() {
-				results[i] = read(entities[i].Name)
-			})
-		}
-		group.Wait()
+	var group errgroup.Group
+	group.SetLimit(maxConcurrentReads)
+	for i := range entities {
+		group.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				return backend.DownstreamError(err)
+			}
+			results[i] = read(entities[i].Name)
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, backend.DownstreamError(err)
 	}
 	return results, nil
 }
