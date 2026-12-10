@@ -17,6 +17,13 @@ type entityDefinition struct {
 	loadError error
 }
 
+func (e entityDefinition) displayName() string {
+	if e.Properties == nil {
+		return ""
+	}
+	return e.Properties.DisplayName
+}
+
 type relationshipDefinition struct {
 	ID         string `json:"id"`
 	Name       string `json:"name"`
