@@ -185,7 +185,7 @@ func loadQueryResources(ctx context.Context, modelID string, timestamp time.Time
 		return nil, err
 	}
 	if !strings.EqualFold(metadata.ID, modelID) || metadata.Name == "" {
-		return nil, fmt.Errorf("metadata for Azure Monitor Health Models is missing its expected id or name")
+		return nil, backend.DownstreamErrorf("metadata for Azure Monitor Health Models is missing its expected id or name")
 	}
 	endpoint, err := ValidateEndpoint(metadata.Properties.DataPlaneURI, audience)
 	if err != nil {
@@ -202,12 +202,14 @@ func loadQueryResources(ctx context.Context, modelID string, timestamp time.Time
 	for i, raw := range entityRecords {
 		entity := &entities[i]
 		if err := json.Unmarshal(raw, entity); err != nil {
-			return nil, backend.PluginError(fmt.Errorf("decode Health Models entity: %w", err))
+			entity.loadError = backend.PluginError(fmt.Errorf("decode Health Models entity list entry %d: %w", i+1, err))
+		} else if entity.ID == "" || !entityNamePattern.MatchString(entity.Name) || entity.Properties == nil {
+			entity.loadError = backend.DownstreamErrorf("malformed Health Models entity list entry %d", i+1)
+		} else if seen[entity.Name] {
+			entity.loadError = backend.DownstreamErrorf("duplicate Health Models entity name %q", entity.Name)
+		} else {
+			seen[entity.Name] = true
 		}
-		if entity.ID == "" || !entityNamePattern.MatchString(entity.Name) || entity.Properties == nil || seen[entity.Name] {
-			return nil, fmt.Errorf("the entity list contains a malformed or duplicate entity")
-		}
-		seen[entity.Name] = true
 	}
 	return &queryResources{
 		endpoint: endpoint, entities: entities, client: &healthClient, armClient: &armClient, modelURL: modelURL,
@@ -225,14 +227,20 @@ func loadQueryRelationships(ctx context.Context, resources *queryResources) erro
 		return err
 	}
 	relationships := make([]relationshipDefinition, len(relationshipRecords))
+	seenRelationships := make(map[string]bool)
 	for i, raw := range relationshipRecords {
 		relationship := &relationships[i]
 		if err := json.Unmarshal(raw, relationship); err != nil {
 			return backend.PluginError(fmt.Errorf("decode Health Models relationship: %w", err))
 		}
 		if relationship.ID == "" || relationship.Name == "" || relationship.Properties.ParentEntityName == "" || relationship.Properties.ChildEntityName == "" {
-			return fmt.Errorf("the relationship list contains a malformed relationship")
+			return backend.DownstreamErrorf("the relationship list contains a malformed relationship")
 		}
+		name := strings.ToLower(relationship.Name)
+		if seenRelationships[name] {
+			return backend.DownstreamErrorf("duplicate Health Models relationship name %q", relationship.Name)
+		}
+		seenRelationships[name] = true
 	}
 	resources.relationships = relationships
 	resources.relationshipsLoaded = true
@@ -244,6 +252,10 @@ func readEntities(ctx context.Context, entities []entityDefinition, read func(st
 	var group errgroup.Group
 	group.SetLimit(maxConcurrentReads)
 	for i := range entities {
+		if entity := entities[i]; entity.loadError != nil {
+			results[i] = entityFailure(entity.Name, entity.loadError)
+			continue
+		}
 		group.Go(func() error {
 			if err := ctx.Err(); err != nil {
 				return backend.DownstreamError(err)

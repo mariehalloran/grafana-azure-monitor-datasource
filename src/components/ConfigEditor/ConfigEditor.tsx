@@ -8,7 +8,7 @@ import { getBackendSrv, isFetchError, config } from '@grafana/runtime';
 import { Alert, Divider, InlineField, Input, SecureSocksProxySettings, TagsInput } from '@grafana/ui';
 
 import ResponseParser from '../../azure_monitor/response_parser';
-import { OPEN_FEATURE_DOMAIN } from '../../featureFlags';
+import { OPEN_FEATURE_DOMAIN, useHealthModelsFlag } from '../../featureFlags';
 import {
   type AzureAPIResponse,
   type AzureMonitorDataSourceJsonData,
@@ -32,7 +32,16 @@ interface ErrorMessage {
 }
 
 export const ConfigEditor = memo(function ConfigEditor(props: Props) {
+  return (
+    <OpenFeatureProvider domain={OPEN_FEATURE_DOMAIN}>
+      <ConfigEditorContent {...props} />
+    </OpenFeatureProvider>
+  );
+});
+
+function ConfigEditorContent(props: Props) {
   const { options, onOptionsChange } = props;
+  const healthModelsEnabled = useHealthModelsFlag();
   const [unsaved, setUnsaved] = useState(false);
   const [error, setError] = useState<ErrorMessage | undefined>(undefined);
 
@@ -156,7 +165,7 @@ export const ConfigEditor = memo(function ConfigEditor(props: Props) {
   }
 
   return (
-    <OpenFeatureProvider domain={OPEN_FEATURE_DOMAIN}>
+    <>
       <DataSourceDescription
         dataSourceName="Azure Monitor"
         docsLink="https://grafana.com/docs/grafana/latest/datasources/azure-monitor/"
@@ -185,7 +194,7 @@ export const ConfigEditor = memo(function ConfigEditor(props: Props) {
             options.jsonData.logsTimeout !== undefined ||
             options.jsonData.metricsTimeout !== undefined ||
             options.jsonData.resourceGraphTimeout !== undefined ||
-            options.jsonData.healthModelsTimeout !== undefined ||
+            (healthModelsEnabled && options.jsonData.healthModelsTimeout !== undefined) ||
             options.jsonData.keepCookies !== undefined
           }
         >
@@ -289,36 +298,38 @@ export const ConfigEditor = memo(function ConfigEditor(props: Props) {
                 onChange={onTimeoutFieldChange('resourceGraphTimeout')}
               />
             </InlineField>
-            <InlineField
-              htmlFor="advanced-http-health-models-timeout"
-              label={t('components.config-editor.label-health-models-timeout', 'Health Models timeout')}
-              labelWidth={24}
-              tooltip={t(
-                'components.config-editor.tooltip-health-models-timeout',
-                'HTTP request timeout for Health Models data-plane requests, in seconds. ARM requests use the Metrics timeout. Default: 30s'
-              )}
-              disabled={options.readOnly}
-              grow
-            >
-              <Input
-                id="advanced-http-health-models-timeout"
-                type="number"
-                min={0}
-                placeholder={t('components.config-editor.placeholder-health-models-timeout', '30')}
-                aria-label={t(
-                  'components.config-editor.aria-label-health-models-timeout',
-                  'Health Models timeout in seconds'
+            {healthModelsEnabled && (
+              <InlineField
+                htmlFor="advanced-http-health-models-timeout"
+                label={t('components.config-editor.label-health-models-timeout', 'Health Models timeout')}
+                labelWidth={24}
+                tooltip={t(
+                  'components.config-editor.tooltip-health-models-timeout',
+                  'HTTP request timeout for Health Models data-plane requests, in seconds. ARM requests use the Metrics timeout. Default: 30s'
                 )}
-                value={options.jsonData.healthModelsTimeout ?? ''}
-                onChange={onTimeoutFieldChange('healthModelsTimeout')}
-              />
-            </InlineField>
+                disabled={options.readOnly}
+                grow
+              >
+                <Input
+                  id="advanced-http-health-models-timeout"
+                  type="number"
+                  min={0}
+                  placeholder={t('components.config-editor.placeholder-health-models-timeout', '30')}
+                  aria-label={t(
+                    'components.config-editor.aria-label-health-models-timeout',
+                    'Health Models timeout in seconds'
+                  )}
+                  value={options.jsonData.healthModelsTimeout ?? ''}
+                  onChange={onTimeoutFieldChange('healthModelsTimeout')}
+                />
+              </InlineField>
+            )}
           </ConfigSubSection>
           {config.secureSocksDSProxyEnabled && (
             <SecureSocksProxySettings options={options} onOptionsChange={onOptionsChange} />
           )}
         </ConfigSection>
       </>
-    </OpenFeatureProvider>
+    </>
   );
-});
+}

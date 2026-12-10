@@ -14,6 +14,7 @@ type entityDefinition struct {
 	Properties *struct {
 		DisplayName string `json:"displayName"`
 	} `json:"properties"`
+	loadError error
 }
 
 type relationshipDefinition struct {

@@ -86,7 +86,7 @@ func getPages(ctx context.Context, client *http.Client, initial *url.URL) ([]jso
 	current := initial
 	for {
 		if seen[current.String()] {
-			return nil, fmt.Errorf("Health Models pagination repeated a page")
+			return nil, backend.DownstreamErrorf("Health Models pagination repeated a page")
 		}
 		seen[current.String()] = true
 		var page struct {
@@ -97,7 +97,7 @@ func getPages(ctx context.Context, client *http.Client, initial *url.URL) ([]jso
 			return nil, err
 		}
 		if page.Value == nil {
-			return nil, fmt.Errorf("Health Models list response must contain a value array")
+			return nil, backend.DownstreamErrorf("Health Models list response must contain a value array")
 		}
 		records = append(records, page.Value...)
 		if page.NextLink == "" {
@@ -105,12 +105,12 @@ func getPages(ctx context.Context, client *http.Client, initial *url.URL) ([]jso
 		}
 		reference, err := url.Parse(page.NextLink)
 		if err != nil {
-			return nil, fmt.Errorf("invalid Health Models nextLink: %w", err)
+			return nil, backend.DownstreamError(fmt.Errorf("invalid Health Models nextLink: %w", err))
 		}
 		next := current.ResolveReference(reference)
 		if next.Scheme != initial.Scheme || next.Host != initial.Host ||
-			next.User != nil || next.Fragment != "" || next.EscapedPath() != initial.EscapedPath() {
-			return nil, fmt.Errorf("Health Models nextLink must stay on the original endpoint and operation")
+			next.User != nil || next.Fragment != "" || !strings.EqualFold(next.EscapedPath(), initial.EscapedPath()) {
+			return nil, backend.DownstreamErrorf("Health Models nextLink must stay on the original endpoint and operation")
 		}
 		if !reference.IsAbs() && reference.Host == "" {
 			params := next.Query()
@@ -122,7 +122,7 @@ func getPages(ctx context.Context, client *http.Client, initial *url.URL) ([]jso
 			next.RawQuery = params.Encode()
 		}
 		if len(seen) >= maxPages {
-			return nil, fmt.Errorf("Health Models pagination exceeded %d pages", maxPages)
+			return nil, backend.DownstreamErrorf("Health Models pagination exceeded %d pages", maxPages)
 		}
 		current = next
 	}

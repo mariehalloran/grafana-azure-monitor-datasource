@@ -315,16 +315,55 @@ func TestBackendQueryReportsEntityFailuresWithoutIncompleteFrames(t *testing.T) 
 	}
 }
 
+func TestBackendQueryReportsDefinitionFailuresWithoutIncompleteFrames(t *testing.T) {
+	for _, history := range []bool{false, true} {
+		t.Run(fmt.Sprintf("history=%t", history), func(t *testing.T) {
+			var healthCalls atomic.Int32
+			info, client := testServices(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.Path {
+				case testModelID + "/entities":
+					return jsonResponse(200, `{"value":[
+						{"id":"a","name":"child-entity","properties":{}},
+						{"id":"b","name":"missing-properties"},
+						{"id":"c","name":"invalid-properties","properties":123},
+						{"id":"d","name":"child-entity","properties":{}}
+					]}`), nil
+				case testModelID + "/relationships":
+					return jsonResponse(200, `{"value":[
+						{"id":"keep","name":"keep","properties":{"parentEntityName":"parent-entity","childEntityName":"child-entity"}},
+						{"id":"omit","name":"omit","properties":{"parentEntityName":"child-entity","childEntityName":"missing-properties"}}
+					]}`), nil
+				}
+				return armResponse(req)
+			}, func(req *http.Request) (*http.Response, error) {
+				healthCalls.Add(1)
+				if req.URL.Path != "/api/entities/child-entity" {
+					return nil, fmt.Errorf("unexpected health read: %s", req.URL.Path)
+				}
+				return jsonResponse(200, `{"entityName":"child-entity","healthState":"Healthy"}`), nil
+			})
+			response, err := (&Datasource{}).ExecuteTimeSeriesQuery(context.Background(), []backend.DataQuery{testQuery(history)}, info, client, testAudience, false)
+			require.NoError(t, err)
+			result := response.Responses["A"]
+			require.ErrorContains(t, result.Error, "snapshot failed for 3 of 4 entities")
+			require.Equal(t, backend.ErrorSourcePlugin, result.ErrorSource)
+			require.Empty(t, result.Frames)
+			require.EqualValues(t, 1, healthCalls.Load())
+			for _, message := range []string{"malformed", "decode", "duplicate"} {
+				require.ErrorContains(t, result.Error, message)
+			}
+		})
+	}
+}
+
 func TestBackendQueryReportsARMErrorsAndUnsafeEndpoints(t *testing.T) {
-	for _, mode := range []string{"ARM error", "missing URL", "unsafe URL", "wrong model", "duplicate entity"} {
+	for _, mode := range []string{"ARM error", "missing URL", "unsafe URL", "wrong model"} {
 		t.Run(mode, func(t *testing.T) {
 			var healthCalls atomic.Int32
 			info, client := testServices(func(req *http.Request) (*http.Response, error) {
 				switch {
 				case mode == "ARM error":
 					return jsonResponse(400, `{"error":{"code":"NoRegisteredProviderFound","message":"API version unavailable"}}`), nil
-				case mode == "duplicate entity" && strings.HasSuffix(req.URL.Path, "/entities"):
-					return jsonResponse(200, `{"value":[{"id":"a","name":"child-entity","properties":{}},{"id":"b","name":"child-entity","properties":{}}]}`), nil
 				case req.URL.Path == testModelID && (mode == "missing URL" || mode == "unsafe URL" || mode == "wrong model"):
 					id, endpoint := testModelID, ""
 					if mode == "unsafe URL" {
@@ -345,10 +384,14 @@ func TestBackendQueryReportsARMErrorsAndUnsafeEndpoints(t *testing.T) {
 			require.Error(t, result.Error)
 			require.Empty(t, result.Frames)
 			require.Zero(t, healthCalls.Load())
-			if mode == "ARM error" {
+			switch mode {
+			case "ARM error":
 				require.ErrorContains(t, result.Error, "API version unavailable")
 				require.Equal(t, backend.ErrorSourceDownstream, result.ErrorSource)
-			} else {
+			case "wrong model":
+				require.ErrorContains(t, result.Error, "missing its expected id or name")
+				require.Equal(t, backend.ErrorSourceDownstream, result.ErrorSource)
+			default:
 				require.NotEqual(t, backend.ErrorSourceDownstream, result.ErrorSource)
 			}
 		})
@@ -658,7 +701,7 @@ func TestBackendQueryReturnsPaginatedRelationships(t *testing.T) {
 }
 
 func TestBackendQueryReportsRelationshipFailures(t *testing.T) {
-	for _, mode := range []string{"HTTP", "decode", "missing parent", "missing child"} {
+	for _, mode := range []string{"HTTP", "decode", "missing parent", "missing child", "duplicate"} {
 		t.Run(mode, func(t *testing.T) {
 			info, client := testServices(func(req *http.Request) (*http.Response, error) {
 				if strings.HasSuffix(req.URL.Path, "/relationships") {
@@ -669,6 +712,11 @@ func TestBackendQueryReportsRelationshipFailures(t *testing.T) {
 						return jsonResponse(200, `{"value":[{"properties":{"parentEntityName":123}}]}`), nil
 					case "missing parent":
 						return jsonResponse(200, `{"value":[{"id":"link","name":"link","properties":{"childEntityName":"child-entity"}}]}`), nil
+					case "duplicate":
+						return jsonResponse(200, `{"value":[
+							{"id":"link","name":"link","properties":{"parentEntityName":"root-entity","childEntityName":"child-entity"}},
+							{"id":"LINK","name":"LINK","properties":{"parentEntityName":"root-entity","childEntityName":"child-entity"}}
+						]}`), nil
 					default:
 						return jsonResponse(200, `{"value":[{"id":"link","name":"link","properties":{"parentEntityName":"root-entity"}}]}`), nil
 					}
@@ -690,9 +738,12 @@ func TestBackendQueryReportsRelationshipFailures(t *testing.T) {
 			case "HTTP":
 				require.Equal(t, backend.ErrorSourceDownstream, result.ErrorSource)
 				require.ErrorContains(t, result.Error, "Relationships denied")
+			case "duplicate":
+				require.Equal(t, backend.ErrorSourceDownstream, result.ErrorSource)
+				require.ErrorContains(t, result.Error, `duplicate Health Models relationship name "LINK"`)
 			default:
 				require.ErrorContains(t, result.Error, "malformed relationship")
-				require.NotEqual(t, backend.ErrorSourceDownstream, result.ErrorSource)
+				require.Equal(t, backend.ErrorSourceDownstream, result.ErrorSource)
 			}
 		})
 	}

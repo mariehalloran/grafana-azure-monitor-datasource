@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	"github.com/stretchr/testify/require"
 )
 
@@ -52,6 +53,7 @@ func TestGetPages(t *testing.T) {
 		{"path relative", "transitions?nextMarker=second", url.Values{"api-version": {DataPlaneAPIVersion}, "startAt": {"start"}, "endAt": {"end"}, "nextMarker": {"second"}}},
 		{"relative override", "?api-version=next&nextMarker=second", url.Values{"api-version": {"next"}, "startAt": {"start"}, "endAt": {"end"}, "nextMarker": {"second"}}},
 		{"absolute", testEndpoint + "/api/entities/child-entity/transitions?nextMarker=second", url.Values{"nextMarker": {"second"}}},
+		{"absolute with different path casing", testEndpoint + "/api/Entities/CHILD-ENTITY/transitions?nextMarker=second", url.Values{"nextMarker": {"second"}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			initial, err := url.Parse(testEndpoint + "/api/entities/child-entity/transitions?api-version=" + DataPlaneAPIVersion + "&startAt=start&endAt=end")
@@ -80,7 +82,7 @@ func TestGetPagesRejectsInvalidContinuations(t *testing.T) {
 	require.NoError(t, err)
 	for _, next := range []string{
 		"https://attacker.test/api/entities/child-entity/transitions",
-		"/api/entities/other-entity/transitions", "?repeat=true", "#fragment",
+		"/api/entities/other-entity/transitions", "?repeat=true", "#fragment", "%invalid",
 	} {
 		t.Run(next, func(t *testing.T) {
 			calls := 0
@@ -92,6 +94,7 @@ func TestGetPagesRejectsInvalidContinuations(t *testing.T) {
 			})}
 			_, err := getPages(context.Background(), client, initial)
 			require.Error(t, err)
+			require.Equal(t, backend.ErrorSourceDownstream, backend.ErrorResponseWithErrorSource(err).ErrorSource)
 			require.LessOrEqual(t, calls, 2)
 		})
 	}
@@ -118,6 +121,11 @@ func TestGetPagesRejectsTruncationAndMalformedLists(t *testing.T) {
 			})}
 			_, err := getPages(context.Background(), client, initial)
 			require.Error(t, err)
+			expectedSource := backend.ErrorSourceDownstream
+			if mode == "wrong type" {
+				expectedSource = backend.ErrorSourcePlugin
+			}
+			require.Equal(t, expectedSource, backend.ErrorResponseWithErrorSource(err).ErrorSource)
 			if mode == "limit" {
 				require.ErrorContains(t, err, "exceeded")
 				require.Equal(t, maxPages, calls)

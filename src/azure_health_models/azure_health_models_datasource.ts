@@ -14,7 +14,7 @@ interface HealthModelResource {
   name: string;
 }
 
-const HEALTH_MODELS_API_VERSION = '2026-11-01';
+const HEALTH_MODELS_API_VERSION = '2026-12-01-preview';
 
 export default class AzureHealthModelsDatasource extends DataSourceWithBackend<
   AzureMonitorQuery,
@@ -39,7 +39,7 @@ export default class AzureHealthModelsDatasource extends DataSourceWithBackend<
   applyTemplateVariables(query: AzureMonitorQuery, scopedVars: ScopedVars): AzureMonitorQuery {
     return {
       ...query,
-      subscription: this.templateSrv.replace(query.subscription || this.defaultSubscriptionId || '', scopedVars),
+      subscription: query.subscription ? this.templateSrv.replace(query.subscription, scopedVars) : query.subscription,
       azureHealthModels: {
         healthModelResourceId: this.templateSrv.replace(
           query.azureHealthModels?.healthModelResourceId || '',
