@@ -11,7 +11,14 @@ interface EntityFieldProps {
 }
 
 const EntityField = ({ entities, selectedEntityName, loading, onChange }: EntityFieldProps) => (
-  <Field label={t('components.health-models-query-editor.label-entity', 'Entity')} labelWidth={12}>
+  <Field
+    label={t('components.health-models-query-editor.label-entity', 'Entity')}
+    tooltip={t(
+      'components.health-models-query-editor.tooltip-entity',
+      'Includes signals from this entity and all of its descendants.'
+    )}
+    labelWidth={12}
+  >
     <Combobox
       aria-label={t('components.health-models-query-editor.aria-label-entity', 'Azure Monitor Health Models entity')}
       options={entities}

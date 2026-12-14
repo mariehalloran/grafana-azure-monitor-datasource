@@ -22,6 +22,11 @@ type signalDefinition struct {
 	DataUnit    string `json:"dataUnit"`
 }
 
+type entitySignal struct {
+	entity entityDefinition
+	signal signalDefinition
+}
+
 type signalHistoryPoint struct {
 	OccurredAt        time.Time `json:"occurredAt"`
 	Value             *float64  `json:"value"`
@@ -37,25 +42,28 @@ func executeSignalHistoryQuery(ctx context.Context, query backend.DataQuery, mod
 	if err != nil {
 		return backend.DataResponse{}, err
 	}
-	var selected *entityDefinition
-	for i := range resources.entities {
-		if resources.entities[i].Name == entityName {
-			if resources.entities[i].loadError != nil {
-				return backend.DataResponse{}, resources.entities[i].loadError
-			}
-			selected = &resources.entities[i]
-		}
-	}
-	if selected == nil {
-		return backend.DataResponse{}, backend.DownstreamErrorf("entity %q does not belong to the selected Health Model at the end of the time range", entityName)
-	}
-	snapshot := readEntitySnapshot(ctx, resources.client, resources.endpoint, entityName, query.TimeRange.To)
-	if snapshot.Error != "" {
-		return backend.DataResponse{}, entityResultsError("snapshot", []entityResult{snapshot})
-	}
-	signals, err := discoverEntitySignals(*selected, snapshot.Snapshot)
+	entities, err := signalHistoryEntities(resources, entityName)
 	if err != nil {
 		return backend.DataResponse{}, err
+	}
+	snapshots, err := readEntities(ctx, entities, func(name string) entityResult {
+		return readEntitySnapshot(ctx, resources.client, resources.endpoint, name, query.TimeRange.To)
+	})
+	if err != nil {
+		return backend.DataResponse{}, err
+	}
+	if err := entityResultsError("snapshot", snapshots); err != nil {
+		return backend.DataResponse{}, err
+	}
+	var signals []entitySignal
+	for i, entity := range entities {
+		discovered, err := discoverEntitySignals(entity, snapshots[i].Snapshot)
+		if err != nil {
+			return backend.DataResponse{}, err
+		}
+		for _, signal := range discovered {
+			signals = append(signals, entitySignal{entity: entity, signal: signal})
+		}
 	}
 	if len(signals) == 0 {
 		frame := data.NewFrame(entityName)
@@ -64,7 +72,7 @@ func executeSignalHistoryQuery(ctx context.Context, query backend.DataQuery, mod
 			PreferredVisualization:         data.VisTypeGraph,
 			PreferredVisualizationPluginID: "stat",
 		}
-		frame.AppendNotices(data.Notice{Severity: data.NoticeSeverityInfo, Text: fmt.Sprintf("Entity %q has no signals at the end of the selected time range.", entityName)})
+		frame.AppendNotices(data.Notice{Severity: data.NoticeSeverityInfo, Text: fmt.Sprintf("Entity %q and its descendants have no signals at the end of the selected time range.", entityName)})
 		return backend.DataResponse{Frames: data.Frames{frame}}, nil
 	}
 
@@ -73,11 +81,11 @@ func executeSignalHistoryQuery(ctx context.Context, query backend.DataQuery, mod
 	group.SetLimit(maxConcurrentReads)
 	for i, signal := range signals {
 		group.Go(func() error {
-			points, err := readSignalHistory(groupCtx, resources.client, resources.endpoint, entityName, signal.Name, query.TimeRange)
+			points, err := readSignalHistory(groupCtx, resources.client, resources.endpoint, signal.entity.Name, signal.signal.Name, query.TimeRange)
 			if err != nil {
-				return fmt.Errorf("read history for signal %q: %w", signal.Name, err)
+				return fmt.Errorf("read history for entity %q signal %q: %w", signal.entity.Name, signal.signal.Name, err)
 			}
-			frames[i] = buildSignalHistoryFrame(query.RefID, entityName, signal, points)
+			frames[i] = buildSignalHistoryFrame(query.RefID, signal.entity, signal.signal, points)
 			return nil
 		})
 	}
@@ -85,6 +93,45 @@ func executeSignalHistoryQuery(ctx context.Context, query backend.DataQuery, mod
 		return backend.DataResponse{}, err
 	}
 	return backend.DataResponse{Frames: frames}, nil
+}
+
+func signalHistoryEntities(resources *queryResources, rootName string) ([]entityDefinition, error) {
+	byName := make(map[string]entityDefinition, len(resources.entities))
+	for _, entity := range resources.entities {
+		byName[entity.Name] = entity
+	}
+	if _, exists := byName[rootName]; !exists {
+		return nil, backend.DownstreamErrorf("entity %q does not belong to the selected Health Model at the end of the time range", rootName)
+	}
+	if err := resources.ensureRelationships(); err != nil {
+		return nil, err
+	}
+	children := make(map[string][]string)
+	for _, relationship := range resources.relationships {
+		parent, child := relationship.Properties.ParentEntityName, relationship.Properties.ChildEntityName
+		children[parent] = append(children[parent], child)
+	}
+	names := []string{rootName}
+	seen := map[string]bool{rootName: true}
+	entities := make([]entityDefinition, 0)
+	for i := 0; i < len(names); i++ {
+		name := names[i]
+		entity, exists := byName[name]
+		if !exists {
+			return nil, backend.DownstreamErrorf("descendant entity %q referenced by Health Model relationships is missing at the end of the selected time range", name)
+		}
+		if entity.loadError != nil {
+			return nil, entity.loadError
+		}
+		entities = append(entities, entity)
+		for _, child := range children[name] {
+			if !seen[child] {
+				seen[child] = true
+				names = append(names, child)
+			}
+		}
+	}
+	return entities, nil
 }
 
 func discoverEntitySignals(entity entityDefinition, snapshot entitySnapshot) ([]signalDefinition, error) {
@@ -163,7 +210,7 @@ func readSignalHistory(ctx context.Context, client *http.Client, endpoint *url.U
 	return points, nil
 }
 
-func buildSignalHistoryFrame(refID, entityName string, signal signalDefinition, points []signalHistoryPoint) *data.Frame {
+func buildSignalHistoryFrame(refID string, entity entityDefinition, signal signalDefinition, points []signalHistoryPoint) *data.Frame {
 	times := make([]time.Time, len(points))
 	values := make([]*float64, len(points))
 	hasNumericValue := false
@@ -175,7 +222,7 @@ func buildSignalHistoryFrame(refID, entityName string, signal signalDefinition, 
 	if label == "" {
 		label = signal.Name
 	}
-	value := data.NewField("value", data.Labels{"entityName": entityName, "signalName": signal.Name}, values)
+	value := data.NewField("value", data.Labels{"entityName": entity.Name, "signalName": signal.Name}, values)
 	value.Config = &data.FieldConfig{
 		DisplayNameFromDS: label,
 		Unit:              utils.ToGrafanaUnit(signal.DataUnit),
@@ -186,7 +233,7 @@ func buildSignalHistoryFrame(refID, entityName string, signal signalDefinition, 
 		latest := points[len(points)-1]
 		value.Config.Description = fmt.Sprintf("Latest sample: %s. Health: %s. %s", latest.OccurredAt.UTC().Format(time.RFC3339Nano), latest.HealthState, latest.AdditionalContext)
 	}
-	frame := data.NewFrame(signal.Name, data.NewField("time", nil, times), value)
+	frame := data.NewFrame(entity.Name+"/"+signal.Name, data.NewField("time", nil, times), value)
 	frame.RefID = refID
 	frame.Meta = &data.FrameMeta{
 		Type:                           data.FrameTypeTimeSeriesMulti,

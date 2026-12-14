@@ -39,6 +39,19 @@ type queryResources struct {
 
 type queryResourceLoader func(modelID string, timestamp time.Time) (*queryResources, error)
 
+func (r *queryResources) ensureRelationships() error {
+	if r.loadRelationships == nil {
+		return nil
+	}
+	relationships, err := r.loadRelationships()
+	if err != nil {
+		return err
+	}
+	r.relationships = relationships
+	r.loadRelationships = nil
+	return nil
+}
+
 func (d *Datasource) ResourceRequest(rw http.ResponseWriter, _ *http.Request, _ *http.Client) (http.ResponseWriter, error) {
 	return rw, fmt.Errorf("Health Models data is only available through query execution")
 }
@@ -119,13 +132,8 @@ func executeSnapshotQuery(ctx context.Context, query backend.DataQuery, modelID 
 	if err != nil {
 		return backend.DataResponse{}, err
 	}
-	if resources.loadRelationships != nil {
-		relationships, err := resources.loadRelationships()
-		if err != nil {
-			return backend.DataResponse{}, err
-		}
-		resources.relationships = relationships
-		resources.loadRelationships = nil
+	if err := resources.ensureRelationships(); err != nil {
+		return backend.DataResponse{}, err
 	}
 	snapshots, err := readSnapshotStates(ctx, resources, query.TimeRange.To)
 	if err != nil {

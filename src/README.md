@@ -10,17 +10,21 @@ Read more about it here:
 
 When Azure Monitor Health Models is enabled, select **Health Models** as the service,
 choose a subscription and Health Model, then select **Entity Signal History** and an
-entity. The query retrieves the entity's configured signals and diagnostic signal
-inputs at the end of the dashboard time range, and follows every history page for
-each signal within that range.
+entity. The query follows parent-to-child Health Model relationships to include
+the selected entity and all its descendants at the end of the dashboard time
+range. It retrieves each entity's configured signals and diagnostic signal inputs,
+and follows every history page for each signal within that range. Shared
+descendants are queried only once, and unrelated entities are excluded.
 
 Use the **Stat** visualization with **Show: Calculate**, **Calculation: Last**, and
-**Graph mode: Area** to show one value and sparkline per signal. Each signal retains
-its own unit from the entity's `dataUnit` metadata, so percentages, counts, and
-durations can appear together without conversion or normalization. Signals without
-unit metadata are left unformatted. Missing numeric values are preserved as null,
-not zero; signals with no samples or only health-state history produce an
-informational notice.
+**Graph mode: Area** to show one value and sparkline per signal. Labels show only
+the signal's display name (or its name when no display name is configured); the
+owning entity remains in the series metadata and unique frame identifier. Each
+signal retains its own unit from the entity's `dataUnit` metadata, so percentages,
+counts, and durations can appear together without conversion or normalization.
+Signals without unit metadata are left unformatted. Missing numeric values are
+preserved as null, not zero; signals with no samples or only health-state history
+produce an informational notice.
 
 Changing the subscription or Health Model clears the selected entity. Entity names
 can also use dashboard variables. Signals deleted before the range end are not

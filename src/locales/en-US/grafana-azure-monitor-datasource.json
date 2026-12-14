@@ -207,7 +207,8 @@
       "label-subscription": "Subscription",
       "label-type": "Query type",
       "no-entities-found": "No entities found",
-      "no-health-models-found": "No health models found"
+      "no-health-models-found": "No health models found",
+      "tooltip-entity": "Includes signals from this entity and all of its descendants."
     },
     "kql-preview": {
       "button-hide": "Hide",
