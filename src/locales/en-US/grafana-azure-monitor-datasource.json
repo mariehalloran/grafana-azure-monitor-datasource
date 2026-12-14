@@ -198,12 +198,15 @@
       "entity-reads-failed": "{{failed}} of {{total}} Health Model entity reads failed; see each entity's error field"
     },
     "health-models-query-editor": {
+      "aria-label-entity": "Azure Monitor Health Models entity",
       "aria-label-health-model": "Azure Monitor Health Model",
       "aria-label-subscription": "Azure Monitor Health Models subscription",
       "aria-label-type": "Azure Monitor Health Models query type",
+      "label-entity": "Entity",
       "label-health-model": "Health Model",
       "label-subscription": "Subscription",
       "label-type": "Query type",
+      "no-entities-found": "No entities found",
       "no-health-models-found": "No health models found"
     },
     "kql-preview": {

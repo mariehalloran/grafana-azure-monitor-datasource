@@ -292,6 +292,10 @@ export const defaultAzureTracesQuery: Partial<AzureTracesQuery> = {
 
 export interface AzureHealthModelsQuery {
   /**
+   * Entity whose signal history is requested.
+   */
+  entityName?: string;
+  /**
    * Full ARM resource ID of the selected Health Model.
    */
   healthModelResourceId?: string;
@@ -302,6 +306,7 @@ export interface AzureHealthModelsQuery {
 }
 
 export enum AzureHealthModelsQueryType {
+  EntitySignalHistory = 'Entity Signal History',
   HealthModelHistory = 'Health Model History',
   HealthModelSnapshot = 'Health Model Snapshot',
 }

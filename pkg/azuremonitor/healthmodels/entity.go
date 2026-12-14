@@ -20,8 +20,11 @@ type entityResult struct {
 }
 
 type entitySnapshot struct {
-	EntityName  string `json:"entityName"`
-	HealthState string `json:"healthState"`
+	EntityName   string `json:"entityName"`
+	HealthState  string `json:"healthState"`
+	SignalInputs []struct {
+		Name string `json:"name"`
+	} `json:"signalInputs"`
 }
 
 type entityTransition struct {

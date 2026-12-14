@@ -271,6 +271,10 @@ export default class Datasource extends DataSourceWithBackend<AzureMonitorQuery,
     return this.azureHealthModelsDatasource.getHealthModels(subscriptionId);
   }
 
+  getHealthModelEntities(healthModelResourceId: string) {
+    return this.azureHealthModelsDatasource.getHealthModelEntities(healthModelResourceId);
+  }
+
   /*Azure Log Analytics */
   getAzureLogAnalyticsWorkspaces(subscriptionId: string) {
     return this.azureLogAnalyticsDatasource.getWorkspaces(subscriptionId);

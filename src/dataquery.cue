@@ -171,11 +171,13 @@ composableKinds: DataQuery: {
 				#AzureHealthModelsQuery: {
 					// Full ARM resource ID of the selected Health Model.
 					healthModelResourceId?: string
+					// Entity whose signal history is requested.
+					entityName?: string
 					// Type of health model query to run.
 					queryType?: #AzureHealthModelsQueryType
 				} @cuetsy(kind="interface")
 
-				#AzureHealthModelsQueryType: "Health Model Snapshot" | "Health Model History" @cuetsy(kind="enum", memberNames="HealthModelSnapshot|HealthModelHistory")
+				#AzureHealthModelsQueryType: "Health Model Snapshot" | "Health Model History" | "Entity Signal History" @cuetsy(kind="enum", memberNames="HealthModelSnapshot|HealthModelHistory|EntitySignalHistory")
 
 				#AzureTracesFilter: {
 					// Property name, auto-populated based on available traces.

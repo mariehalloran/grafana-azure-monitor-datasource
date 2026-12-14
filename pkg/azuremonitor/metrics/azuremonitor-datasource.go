@@ -996,28 +996,7 @@ func formatAzureMonitorLegendKey(query *types.AzureMonitorQuery, resourceId stri
 //
 //	https://github.com/grafana/grafana/blob/main/packages/grafana-data/src/valueFormats/categories.ts#L24
 func toGrafanaUnit(unit string) string {
-	switch unit {
-	case "BitsPerSecond":
-		return "bps"
-	case "Bytes":
-		return "decbytes" // or ICE
-	case "BytesPerSecond":
-		return "Bps"
-	case "Count":
-		return "short" // this is used for integers
-	case "CountPerSecond":
-		return "cps"
-	case "Percent":
-		return "percent"
-	case "MilliSeconds":
-		return "ms"
-	case "Seconds":
-		return "s"
-	}
-	return unit // this will become a suffix in the display
-	// "ByteSeconds", "Cores", "MilliCores", and "NanoCores" all both:
-	// 1. Do not have a corresponding unit in Grafana's current list.
-	// 2. Do not have the unit listed in any of Azure Monitor's supported metrics anyways.
+	return utils.ToGrafanaUnit(unit)
 }
 
 func extractResourceNameFromMetricsURL(url string) string {

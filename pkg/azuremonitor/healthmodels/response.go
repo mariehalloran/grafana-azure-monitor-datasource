@@ -1,5 +1,7 @@
 package healthmodels
 
+import "encoding/json"
+
 type healthModel struct {
 	ID         string `json:"id"`
 	Name       string `json:"name"`
@@ -15,6 +17,7 @@ type entityDefinition struct {
 		DisplayName string `json:"displayName"`
 	} `json:"properties"`
 	loadError error
+	raw       json.RawMessage
 }
 
 func (e entityDefinition) displayName() string {

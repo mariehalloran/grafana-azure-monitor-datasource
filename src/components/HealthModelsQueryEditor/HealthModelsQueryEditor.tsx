@@ -8,6 +8,7 @@ import type Datasource from '../../datasource';
 import { type AzureMonitorQuery } from '../../types/query';
 import { type AzureMonitorErrorish, type VariableOptionGroup } from '../../types/types';
 
+import EntityField from './EntityField';
 import HealthModelField from './HealthModelField';
 import HealthModelsQueryTypeField from './HealthModelsQueryTypeField';
 import SubscriptionField from './SubscriptionField';
@@ -23,10 +24,12 @@ interface HealthModelsQueryEditorProps {
 
 const SUBSCRIPTIONS_ERROR_SOURCE = 'health-models-subscriptions';
 const HEALTH_MODELS_ERROR_SOURCE = 'health-models-list';
+const ENTITIES_ERROR_SOURCE = 'health-models-entities';
 const DEFAULT_HEALTH_MODELS_QUERY_TYPE = AzureHealthModelsQueryType.HealthModelSnapshot;
 const HEALTH_MODELS_QUERY_TYPES = new Set<AzureHealthModelsQueryType>([
   AzureHealthModelsQueryType.HealthModelSnapshot,
   AzureHealthModelsQueryType.HealthModelHistory,
+  AzureHealthModelsQueryType.EntitySignalHistory,
 ]);
 
 const HealthModelsQueryEditor = ({
@@ -53,6 +56,33 @@ const HealthModelsQueryEditor = ({
 
   const selectedHealthModelResourceId = query.azureHealthModels?.healthModelResourceId;
   const selectedHealthModelsQueryType = query.azureHealthModels?.queryType;
+  const isSignalHistory = selectedHealthModelsQueryType === AzureHealthModelsQueryType.EntitySignalHistory;
+  const [entities, setEntities] = useState<Array<ComboboxOption<string>>>([]);
+  const [loadingEntities, setLoadingEntities] = useState(Boolean(selectedHealthModelResourceId && isSignalHistory));
+  const [entitiesSource, setEntitiesSource] = useState({
+    datasource,
+    modelId: selectedHealthModelResourceId,
+    isSignalHistory,
+  });
+  if (
+    entitiesSource.datasource !== datasource ||
+    entitiesSource.modelId !== selectedHealthModelResourceId ||
+    entitiesSource.isSignalHistory !== isSignalHistory
+  ) {
+    setEntitiesSource({ datasource, modelId: selectedHealthModelResourceId, isSignalHistory });
+    setEntities([]);
+    setLoadingEntities(Boolean(selectedHealthModelResourceId && isSignalHistory));
+  }
+  const entityOptions = variableOptionGroup
+    ? [
+        ...entities,
+        ...variableOptionGroup.options.map((option) => ({
+          label: option.label,
+          value: option.value,
+          group: variableOptionGroup.label,
+        })),
+      ]
+    : entities;
   const subscriptionOptions = variableOptionGroup
     ? [
         ...subscriptions,
@@ -136,6 +166,44 @@ const HealthModelsQueryEditor = ({
   }, [datasource, selectedSubscription, setError]);
 
   useEffect(() => {
+    let canceled = false;
+
+    if (!isSignalHistory || !selectedHealthModelResourceId) {
+      setError(ENTITIES_ERROR_SOURCE, undefined);
+      return;
+    }
+
+    datasource
+      .getHealthModelEntities(selectedHealthModelResourceId)
+      .then((results) => {
+        if (!canceled) {
+          setEntities(
+            results.map((entity) => ({
+              label: entity.text,
+              value: entity.value,
+              description: entity.value,
+            }))
+          );
+          setError(ENTITIES_ERROR_SOURCE, undefined);
+        }
+      })
+      .catch((error) => {
+        if (!canceled) {
+          setError(ENTITIES_ERROR_SOURCE, error);
+        }
+      })
+      .finally(() => {
+        if (!canceled) {
+          setLoadingEntities(false);
+        }
+      });
+
+    return () => {
+      canceled = true;
+    };
+  }, [datasource, isSignalHistory, selectedHealthModelResourceId, setError]);
+
+  useEffect(() => {
     const topHealthModelResourceId = healthModels[0]?.value;
     if (!topHealthModelResourceId || !selectedSubscription || selectedHealthModelResourceId) {
       return;
@@ -176,6 +244,7 @@ const HealthModelsQueryEditor = ({
       azureHealthModels: {
         ...query.azureHealthModels,
         healthModelResourceId: undefined,
+        entityName: undefined,
       },
     });
   };
@@ -188,6 +257,7 @@ const HealthModelsQueryEditor = ({
       azureHealthModels: {
         ...query.azureHealthModels,
         healthModelResourceId: selection.value,
+        entityName: undefined,
         queryType: query.azureHealthModels?.queryType ?? DEFAULT_HEALTH_MODELS_QUERY_TYPE,
       },
     });
@@ -206,6 +276,18 @@ const HealthModelsQueryEditor = ({
         ...query.azureHealthModels,
         healthModelResourceId: selectedHealthModelResourceId,
         queryType: selection.value,
+      },
+    });
+  };
+
+  const onEntityChange = (selection: ComboboxOption<string>) => {
+    onChange({
+      ...query,
+      subscription: selectedSubscription,
+      queryType: AzureQueryType.AzureHealthModels,
+      azureHealthModels: {
+        ...query.azureHealthModels,
+        entityName: selection.value,
       },
     });
   };
@@ -232,6 +314,14 @@ const HealthModelsQueryEditor = ({
             disabled={!selectedHealthModelResourceId}
             onQueryTypeChange={onQueryTypeChange}
           />
+          {isSignalHistory && selectedHealthModelResourceId && (
+            <EntityField
+              entities={entityOptions}
+              selectedEntityName={query.azureHealthModels?.entityName}
+              loading={loadingEntities}
+              onChange={onEntityChange}
+            />
+          )}
         </EditorFieldGroup>
       </EditorRow>
     </EditorRows>

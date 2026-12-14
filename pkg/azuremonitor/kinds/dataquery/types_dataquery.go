@@ -480,6 +480,8 @@ func NewAzureTracesFilter() *AzureTracesFilter {
 type AzureHealthModelsQuery struct {
 	// Full ARM resource ID of the selected Health Model.
 	HealthModelResourceId *string `json:"healthModelResourceId,omitempty"`
+	// Entity whose signal history is requested.
+	EntityName *string `json:"entityName,omitempty"`
 	// Type of health model query to run.
 	QueryType *AzureHealthModelsQueryType `json:"queryType,omitempty"`
 }
@@ -664,6 +666,7 @@ type AzureHealthModelsQueryType string
 const (
 	AzureHealthModelsQueryTypeHealthModelSnapshot AzureHealthModelsQueryType = "Health Model Snapshot"
 	AzureHealthModelsQueryTypeHealthModelHistory  AzureHealthModelsQueryType = "Health Model History"
+	AzureHealthModelsQueryTypeEntitySignalHistory AzureHealthModelsQueryType = "Entity Signal History"
 )
 
 type SelectableValue struct {

@@ -23,6 +23,12 @@ interface HealthModelResource {
   name: string;
 }
 
+interface HealthModelEntityResource extends HealthModelResource {
+  properties?: {
+    displayName?: string;
+  };
+}
+
 const HEALTH_MODELS_API_VERSION = '2026-12-01-preview';
 
 export default class AzureHealthModelsDatasource extends DataSourceWithBackend<
@@ -42,7 +48,12 @@ export default class AzureHealthModelsDatasource extends DataSourceWithBackend<
   }
 
   filterQuery(query: AzureMonitorQuery): boolean {
-    return !query.hide && Boolean(query.azureHealthModels?.healthModelResourceId);
+    return (
+      !query.hide &&
+      Boolean(query.azureHealthModels?.healthModelResourceId) &&
+      (query.azureHealthModels?.queryType !== AzureHealthModelsQueryType.EntitySignalHistory ||
+        Boolean(query.azureHealthModels.entityName))
+    );
   }
 
   query(request: DataQueryRequest<AzureMonitorQuery>): Observable<DataQueryResponse> {
@@ -84,6 +95,9 @@ export default class AzureHealthModelsDatasource extends DataSourceWithBackend<
       ...query,
       subscription: query.subscription ? this.templateSrv.replace(query.subscription, scopedVars) : query.subscription,
       azureHealthModels: {
+        entityName: query.azureHealthModels?.entityName
+          ? this.templateSrv.replace(query.azureHealthModels.entityName, scopedVars)
+          : undefined,
         healthModelResourceId: this.templateSrv.replace(
           query.azureHealthModels?.healthModelResourceId || '',
           scopedVars
@@ -91,6 +105,26 @@ export default class AzureHealthModelsDatasource extends DataSourceWithBackend<
         queryType: query.azureHealthModels?.queryType ?? AzureHealthModelsQueryType.HealthModelSnapshot,
       },
     };
+  }
+
+  async getHealthModelEntities(healthModelResourceId: string): Promise<Array<{ text: string; value: string }>> {
+    const modelId = this.templateSrv.replace(healthModelResourceId);
+    if (!modelId) {
+      return [];
+    }
+
+    const entities = await fetchAllArmPages<HealthModelEntityResource>(
+      this.resourcePath,
+      `${this.resourcePath}${modelId}/entities?api-version=${HEALTH_MODELS_API_VERSION}`,
+      (path) => this.getResource<AzureAPIResponse<HealthModelEntityResource>>(path)
+    );
+
+    return entities
+      .filter((entity) => Boolean(entity.name))
+      .map((entity) => ({
+        text: entity.properties?.displayName || entity.name,
+        value: entity.name,
+      }));
   }
 
   async getHealthModels(subscriptionId: string): Promise<Array<{ text: string; value: string }>> {

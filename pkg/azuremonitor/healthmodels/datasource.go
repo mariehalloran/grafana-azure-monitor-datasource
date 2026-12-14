@@ -101,6 +101,11 @@ func executeQuery(ctx context.Context, query backend.DataQuery, loadResources qu
 		return executeSnapshotQuery(ctx, query, modelID, loadResources)
 	case dataquery.AzureHealthModelsQueryTypeHealthModelHistory:
 		return executeHistoryQuery(ctx, query, modelID, loadResources)
+	case dataquery.AzureHealthModelsQueryTypeEntitySignalHistory:
+		if healthQuery.EntityName == nil || !entityNamePattern.MatchString(*healthQuery.EntityName) {
+			return backend.DataResponse{}, backend.DownstreamErrorf("select a valid Health Model entity")
+		}
+		return executeSignalHistoryQuery(ctx, query, modelID, *healthQuery.EntityName, loadResources)
 	default:
 		return backend.DataResponse{}, backend.DownstreamErrorf("unsupported Health Models query type: %s", queryType)
 	}
@@ -208,6 +213,7 @@ func loadQueryResources(ctx context.Context, modelID string, timestamp time.Time
 			entity.loadError = backend.DownstreamErrorf("duplicate Health Models entity name %q", entity.Name)
 		} else {
 			seen[entity.Name] = true
+			entity.raw = raw
 			continue
 		}
 		skipped[entity.Name] = true
